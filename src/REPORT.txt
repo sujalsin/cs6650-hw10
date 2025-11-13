@@ -1,0 +1,255 @@
+Leader-Follower KV Service Summary
+==================================
+
+1. Architecture Overview
+------------------------
+- `cmd/leader` starts the same Go binary for both roles. Leaders run with `--role leader`. Followers run with `--role follower --id followerN`.
+- `internal/kv` is the in-memory key value store. It keeps a logical version counter per key so we can tell which replica is newest.
+- `internal/cluster/leader` is the traffic cop. It accepts writes, bumps the local version, then pushes the update to each follower in order. It tracks how many replicas replied so it can enforce the configured `(W)` requirement. Reads run through the same type and call out to followers when a quorum is needed.
+- `internal/cluster/follower` receives replication messages from the leader, waits 100 ms to mimic disk work, then stores the new version. When the leader asks for a read it waits 50 ms to mimic extra latency.
+- `internal/api` exposes `POST /set`, `GET /get`, `GET /local_read`, `POST /internal/replicate`, and `GET /health`. Followers return 405 for `/set`.
+- `cmd/loadtester` is the traffic generator. It keeps the expected version for each key, flags stale reads, measures latency, and writes a metrics JSON file plus summary statistics.
+
+1a. Deployment Topology (AWS)
+-----------------------------
+- **Compute**: one ECS Fargate service for the leader plus four single-task follower services.
+- **Networking**: one Application Load Balancer. Port 80 forwards to the leader target group. Ports 8081–8084 forward to follower target groups `follower1` to `follower4`. Security groups allow inbound traffic on all five listener ports and allow the ALB to reach the ECS tasks.
+- **Service discovery**: the leader is passed a static peer list made of the ALB DNS name plus the follower listener ports (for example `http://<alb>:8081`). No Cloud Map is required.
+- **Image distribution**: Terraform builds the Docker image from `src/Dockerfile` and pushes it to ECR using the docker provider.
+- **Logging**: CloudWatch log group `/ecs/CS6650L2` stores container output.
+
+2. Replication Strategies and Quorum Handling
+---------------------------------------------
+- Strategies are selected via `--strategy` with presets:
+  * `strong`  → `W=5`, `R=1` (leader waits for every follower before acknowledging writes; reads served locally on leader).
+  * `fast`    → `W=1`, `R=5` (leader responds after its own write but still replicates to followers; reads consult every node and return the highest version).
+  * `quorum`  → `W=3`, `R=3` (majority consensus for both writes and reads; remaining followers continue replicating asynchronously after the quorum is met).
+- Leader logic tracks replication success counts, surfaces `ErrWriteQuorum` / `ErrReadQuorum`, and always sends replication messages sequentially with a 200 ms delay between followers. Followers sleep 100 ms before applying an update and add a 50 ms delay to reads initiated by the leader.
+- Local reads use the store’s logical clock to ignore stale replication writes (versions lower than the stored version are discarded).
+
+3. API Contract
+---------------
+- `POST /set` → `{"key","value"}` (201 on success). Writes are rejected on followers.
+- `GET /get?key=K` → returns `{value,version,updated}` or 404. Leader enforces the configured read quorum by consulting HTTP peers.
+- `GET /local_read?key=K` → returns the node’s current value without coordination. This intentionally exposes inconsistency during fast-write windows.
+- `POST /internal/replicate` is invoked only by the leader to deliver versioned updates to followers.
+
+4. Testing
+----------
+- `internal/cluster/leader_test.go` spins up in-memory HTTP servers for one leader and four followers.
+  * `TestLeaderStrongConsistencyRead` verifies that the strong strategy keeps leader and followers aligned immediately after a write.
+  * `TestLeaderLocalReadExposesStaleness` writes with `W=1` and proves that `local_read` on a follower still returns the old version during the replication window.
+  * `TestLeaderReadQuorumReturnsLatestVersion` ensures that even when followers lag, a leader-side read under `R=5` returns the newest version.
+- Run tests via `go test ./...` or `make test` from the `src/` directory.
+
+5. Load Testing and Metrics Workflow
+------------------------------------
+- Build the Docker image or run the binary directly; the load tester binary is included in the container at `/usr/local/bin/loadtester`.
+- Example local run (against the docker-compose cluster):
+  ```
+  loadtester \
+    --leader http://localhost:8080 \
+    --read-targets http://localhost:8080,http://localhost:8081,http://localhost:8082,http://localhost:8083,http://localhost:8084 \
+    --read-ratio 0.9 \
+    --duration 120s \
+    --key-count 48 \
+    --concurrency 16 \
+    --out metrics-strong-90-10.json
+  ```
+- Output JSON includes one record per request with latency, status (`ok`, `stale`, `miss`, `error`), observed and expected versions, and the interval between the read and the preceding write of that key.
+- `scripts/generate_plots.py metrics.json --output-dir plots/ --prefix strong_` produces:
+  * Histogram of read latencies.
+  * Histogram of write latencies.
+  * Histogram of read-after-write intervals.
+  Each invocation prints mean/p50/p90/p99 to stdout for quick inspection.
+- Capture four read/write ratios (`1/99`, `10/90`, `50/50`, `90/10`) for each strategy (`strong`, `fast`, `quorum`). Store raw metrics JSON plus generated plots for later analysis.
+- Graph files created so far:
+  * `plots/strong_*_{read_latency,write_latency,read_write_interval}.png`
+  * `plots/fast_*_{read_latency,write_latency,read_write_interval}.png`
+  * `plots/quorum_*_{read_latency,write_latency,read_write_interval}.png`
+  Metrics JSON files are under `src/metrics/` with prefixes `strong-`, `fast-`, and `quorum-`. Each file contains per request entries plus summary percentiles.
+
+6. Results Discussion Template
+------------------------------
+After running the matrix above, summarise in the report (or companion notebook):
+- Overall throughput and tail latency per ratio/strategy.
+- Fraction of stale reads observed (expect near-zero for `W=5`, higher for `W=1` under follower-heavy reads).
+- Correlate read/write interval distributions with stale-read counts to highlight inconsistency windows.
+- Explain why each strategy excels/falters for the tested mix (e.g., `fast` favours write-heavy workloads at the cost of short-lived inconsistency; `strong` ensures durability but increases write latency).
+- Recommend which configuration is best suited for OLTP-style workloads (write-heavy, latency sensitive) vs. analytics (read-biased, tolerant of longer writes) vs. cache-like scenarios.
+
+7. Container & Compose Workflow
+-------------------------------
+- Build locally: `make docker-build` (equivalent to `docker build -t leader-follower:latest .`).
+- Launch the five-node cluster: `docker compose up --build`. Override strategy with `STRATEGY=fast docker compose up`.
+- Tear down: `docker compose down -v`.
+- Followers listen on host ports `8081-8084`; leader is exposed on `8080`.
+- The load tester binary is bundled in the image and can be executed via `docker run --rm leader-follower:latest loadtester ...` if desired.
+
+8. Terraform Integration Notes
+-------------------------------
+- Existing Terraform modules under `terraform/` provide ECR repositories, ECS task definitions, networking, and an ALB. Integrate this service by:
+  * Publishing the built container image to the provisioned ECR repository (module `modules/ecr`).
+  * Creating an ECS task definition for the leader service (module `modules/ecs`). Include four follower tasks if they should also run under ECS, or manage followers separately depending on deployment topology.
+  * Supplying container command overrides to set `--role`, `--strategy`, and peer lists. Consider using AWS Cloud Map or an internal load balancer so the leader can enumerate follower endpoints without hard-coded IPs.
+  * Wiring the ALB listener (module `modules/alb`) to the leader task for external access, and using security groups from `modules/network` to restrict follower access as needed.
+- Ensure IAM task roles permit pulling from the ECR repository and writing logs to CloudWatch (module `modules/logging`).
+
+9. Teammate Handoff – Leaderless Extension
+-------------------------------------------
+- `cmd/leader` can be extended with a `--mode leaderless` flag or a separate binary to support coordinator-less writes. Suggested steps:
+  * Implement a new `internal/cluster/leaderless` package that reuses `kv.Store` but treats every node as a potential coordinator.
+  * Reuse the load tester; it already tracks staleness and can be pointed at the leaderless cluster once endpoints are exposed.
+  * Update Docker Compose to add a leaderless profile for manual testing.
+- Please document any additional API differences in `REPORT.txt` before final delivery.
+
+10. Known Limitations and Next Steps
+------------------------------------
+- No persistent storage; all data resides in-memory and is cleared on restart.
+- Peer discovery is static, passed via `--peers`. For dynamic environments, integrate a service registry or configuration service.
+- The current `docker-compose.yml` exposes each follower on a unique host port; production deployments should rely on an internal overlay network instead.
+- Terraform wiring for this image is not automated yet; publishing to ECR and updating task definitions remains manual.
+- Load tester currently emits JSON only; consider adding CSV summaries or integrating directly with analysis notebooks.
+
+11. Quick Start Checklist
+-------------------------
+- `cd src && make test` — run unit tests.
+- `cd src && docker compose up --build` — launch 1 leader + 4 followers locally.
+- Run load tester against the cluster for the required read/write ratios.
+- Use `scripts/generate_plots.py` to turn metrics into plots; archive both raw metrics and PNGs for submission.
+- Update this report with empirical findings once load-test data is available.
+- Current strong-strategy AWS run (N=5, W=5, R=1, duration 60 s, concurrency 16) produced:
+  * 99%/1% mix → avg read 88.9 ms (p50/p90/p99: 92/119/146 ms), avg write 1.26 s, stale reads 487 (followers lag under heavy read traffic).
+  * 90%/10% → avg read 88.4 ms, avg write 1.26 s, stale reads 50, read-after-write interval p99 ≈23.6 s.
+  * 50%/50% → avg read 81.2 ms, avg write 1.26 s, no stale reads; p99 write latency ~1.38 s.
+  * 10%/90% → avg read 79.5 ms, avg write 1.27 s, read-after-write interval p99 ≈18.9 s.
+  Metrics JSON in `src/metrics/strong-*.json`, plots in `src/plots/strong_*_{read_latency,write_latency,read_write_interval}.png`.
+- Fast strategy highlights:
+  * 99%/1% → avg read 93.3 ms, avg write 0.94 s. Writes are faster than strong but still dominated by replication to five followers. Stale reads 466 because reads hit followers before replication completes.
+  * 90%/10% → avg read 101.7 ms, avg write 50 ms. Stale reads vanish because the leader returns immediately and most reads go to leader.
+  * 50%/50% → avg read 103.3 ms, avg write 50 ms. Stale reads climb to 2347 because followers lag behind under heavy write traffic.
+  * 10%/90% → avg read 103.1 ms, avg write 66.9 ms. Heavy writes stay cheap; stale reads 878 as expected for W=1.
+  Metrics JSON `metrics/fast-*.json`, plots `plots/fast_*_{...}.png`.
+- Quorum strategy highlights:
+  * 99%/1% → avg read 101.4 ms, avg write 227 ms. Stale reads 124 because the leader waits for three replicas so most readers see consistent data.
+  * 90%/10% → avg read 100.5 ms, avg write 559 ms. Tail is driven by waiting for three acknowledgements.
+  * 50%/50% → avg read 90.1 ms, avg write 647 ms. Balanced load, zero stale reads, but write tail ~740 ms.
+  * 10%/90% → avg read 88.5 ms, avg write 640 ms. Writes remain slower than fast but far faster than strong.
+  Metrics JSON `metrics/quorum-*.json`, plots `plots/quorum_*_{...}.png`.
+
+Strong vs Fast vs Quorum Summary:
+- Best for strict consistency: strong. Lowest stale reads but highest write latency (1.2–1.3 s).
+- Best for throughput and low write latency: fast. Use when the application can tolerate stale reads (feeds, logging).
+- Balanced read/write with bounded latency: quorum. Writes finish in ~0.6 s while keeping stale reads low.
+
+12. Code Walkthrough and Operational Notes
+------------------------------------------
+This section answers “how does the code work”, “what happens on read and write for each quorum”, and “what should the on-call know”.
+
+**Boot sequence**
+- The binary reads CLI flags. `main.go` resolves the role and strategy. It builds a `kv.Store`, sets up HTTP peers (leader) or prepares to accept replication (follower). It registers handlers via `internal/api`.
+- The leader’s peer list is a slice of `NewHTTPPeer` objects, each pointing to one follower listener on the ALB.
+
+**Write path**
+1. `POST /set` hits the leader. Followers reject the call with 405 so clients do not accidentally write to them.
+2. `internal/api.Server` calls `Leader.HandleSet`.
+3. `Leader.HandleSet` bumps the logical clock in the store, then walks the follower list. After each `Replicate` call it sleeps 200 ms to mimic disk flush time.
+4. Strategies:
+   - `strong` (`W=5`): leader waits for every follower. No acknowledgement to the client until five writes succeed. Any failure returns `ErrWriteQuorum` (HTTP 503). Followers that fail replication keep retrying in the background.
+   - `fast` (`W=1`): leader returns after its local write. The remaining follower updates run asynchronously. Expect stale reads until replication completes.
+   - `quorum` (`W=3`): leader waits for three successful acknowledgements. It still pushes to the rest in the background.
+5. Errors are wrapped with follower IDs so we can trace which node failed. Context deadlines protect against hung replicas.
+
+**Read path**
+1. `GET /get?key=X` lands on either the leader or a follower (because the load tester spreads reads across all read targets).
+2. Leader handling:
+   - For `R=1` it just reads local state.
+   - For `R=5` it issues parallel `Get` calls to followers and waits for a response from each. Any node returning a smaller version counts as stale, and the leader still chooses the highest version. If a follower timeouts the leader reports `ErrReadQuorum`.
+   - For `R=3` it waits for three successful responses then picks the highest version.
+3. Follower handling:
+   - For client reads it implements the artificial 50 ms delay and returns the local value.
+   - For testing reads `GET /local_read` exposes the local store instantly. This route is only for unit tests and load test diagnostics.
+
+**Tricky parts**
+- **Version monotonicity**: follower `SetWithVersion` checks the stored version and discards replications with older versions. This protects against out-of-order delivery.
+- **Peers list**: with ALB based routing, each follower still looks like the ALB DNS name so log entries can be noisy. We include the port in error strings to identify the listener.
+- **Quorum math**: we count the leader’s own write as one success when evaluating `W`. For `W=1` we still start asynchronous replication so followers catch up.
+- **Context lifetime**: reads and writes respect request contexts. If the ALB drops a client early the replication loops stop.
+
+13. AWS Deployment Guide
+------------------------
+Use these steps once per strategy. Strategy changes require updating `replication_strategy` in `terraform/variables.tf` and applying again.
+
+1. **Build image**
+   - `cd src`
+   - `make docker-build`
+2. **Push image** (one time or after code changes)
+   - `aws ecr get-login-password --region us-west-2 | docker login --username AWS --password-stdin <account>.dkr.ecr.us-west-2.amazonaws.com`
+   - `docker tag leader-follower:latest <account>.dkr.ecr.us-west-2.amazonaws.com/ecr_service:latest`
+   - `docker push <account>.dkr.ecr.us-west-2.amazonaws.com/ecr_service:latest`
+3. **Provision**
+   - `cd terraform`
+   - `terraform init`
+   - `terraform apply -auto-approve`
+   Outputs:
+     * `alb_dns_name` example `CS6650L2-alb-2011981654.us-west-2.elb.amazonaws.com`
+     * `leader_service_name` and follower service names for ECS inspection.
+4. **Health check**
+   - `curl http://<alb_dns_name>/health` (leader)
+   - `curl http://<alb_dns_name>:8081/health` through `:8084` (followers)
+5. **Run load tests**
+   - `cd src`
+   - `go build -o bin/loadtester ./cmd/loadtester`
+   - Run once per read/write mix (examples below).
+
+14. Load Test Commands and Recorded Results
+-------------------------------------------
+Example commands (strong strategy):
+```
+./bin/loadtester \
+  --leader http://CS6650L2-alb-2011981654.us-west-2.elb.amazonaws.com \
+  --read-targets http://CS6650L2-alb-2011981654.us-west-2.elb.amazonaws.com,\
+http://CS6650L2-alb-2011981654.us-west-2.elb.amazonaws.com:8081,\
+http://CS6650L2-alb-2011981654.us-west-2.elb.amazonaws.com:8082,\
+http://CS6650L2-alb-2011981654.us-west-2.elb.amazonaws.com:8083,\
+http://CS6650L2-alb-2011981654.us-west-2.elb.amazonaws.com:8084 \
+  --read-ratio 0.99 \
+  --duration 60s \
+  --concurrency 16 \
+  --key-count 32 \
+  --out metrics/strong-99-01.json
+```
+
+Recorded metrics (strong strategy):
+- `99% read / 1% write`:
+  * Reads: mean 88.9 ms. Writes: mean 1.26 s.
+  * Percentiles (read) 92 / 119 / 146 ms. (write) 1257 / 1279 / 1293 ms.
+  * Stale reads: 487. Cause: followers lag while leader waits for all writes.
+  * Intervals between write and next read of same key: p99 ~45.9 s.
+- `90% / 10%`:
+  * Reads mean 88.4 ms. Writes mean 1.26 s. 50 stale reads. Intervals p99 ~23.6 s.
+- `50% / 50%`:
+  * Reads mean 81.2 ms. Writes mean 1.26 s. No stale reads. Writers dominate so followers stay close, but write percentiles climb to ~1.38 s at p99 due to sequential replication.
+- `10% / 90%`:
+  * Reads mean 79.5 ms. Writes mean 1.27 s. Very few reads, so intervals are shorter (p50 3.5 s). No stale reads because leader keeps up.
+- Plots for each mix are in `src/plots/`. Each figure shows the histogram, not just a line plot, so you can see the tail.
+
+Discussion:
+- Strong strategy keeps replicas consistent but write latency is high because the leader does sequential replication with 200 ms sleeps. At high write ratios the write percentiles dominate, but reads still sit below 90 ms on average because the leader returns locally. W=5 R=1 is best for safety-critical workloads such as orders or inventory adjustments.
+- Fast strategy removes the synchronous replication cost. Writes return in 50–70 ms even at 90% write mix. However stale read counts jump whenever followers are polled before replication. This matches expectations for social feeds, telemetry, or cache invalidation where eventual consistency is acceptable.
+- Quorum strategy strikes a middle ground. W=3 R=3 means the leader waits for two followers before replying so write latency drops to ~0.6 s while stale reads largely disappear. This fits collaborative editing, messaging, or systems that need bounded inconsistency windows without the full W=5 cost.
+- Tail behaviour: strong has the longest write tail because it serializes replication. Fast has the longest read tail under heavy write load because followers are stale. Quorum has moderate tails because reads must collect three responses.
+
+15. What Happens on Every Request (Friend-Hand-off Notes)
+---------------------------------------------------------
+- **When a write request arrives**: leader stores locally, computes the new version, then loops through followers. Each call is synchronous under strong quorum. Failures return HTTP 503 with details. Once the quorum condition is met the leader responds. Any leftover followers get their replication in a goroutine.
+- **When a read request arrives**: leader either returns local or collects follower data based on `R`. Followers handle reads with a delay to mimic disk I/O. Follower reads never change state. The load tester can call `/local_read` to inspect in-flight replication.
+- **Error handling**: all HTTP handlers return JSON errors or status text. `ErrWriteQuorum` and `ErrReadQuorum` map to HTTP 503 so clients know to retry. Timeouts are bounded by context deadlines (5 s).
+- **Testing**: integration tests spin up an HTTP server per follower using the same code so the behaviour matches production. Use those tests for regression checks after refactors.
+- **Maintenance**: if you add new followers, update `follower_ports` in Terraform and reapply. Keep the 200 ms and 100 ms delays unless the assignment changes.
+
+16. Final Notes
+---------------
+- All metrics and plots cited above are stored in the repository under `src/metrics` and `src/plots`.
+- `REPORT.txt` now captures architecture, deployment, code behaviour, and empirical findings for all three replication strategies.
+- Remaining work is limited to packaging (PDF report, slides, etc.) and any additional analysis the course staff requests.

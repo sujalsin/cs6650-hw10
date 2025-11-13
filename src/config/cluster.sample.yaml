@@ -1,0 +1,17 @@
+nodes:
+  - id: leader
+    addr: http://localhost:8080
+    role: leader
+  - id: follower1
+    addr: http://localhost:8081
+    role: follower
+  - id: follower2
+    addr: http://localhost:8082
+    role: follower
+  - id: follower3
+    addr: http://localhost:8083
+    role: follower
+  - id: follower4
+    addr: http://localhost:8084
+    role: follower
+strategy: strong

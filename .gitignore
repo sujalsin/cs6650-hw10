@@ -1,0 +1,10 @@
+.gocache
+.idea
+.vscode
+.env
+.terraform
+.terraform.lock.hcl
+terraform.tfstate
+terraform.tfstate.backup
+terraform.tfvars
+.terraform.tfstate.lock.info

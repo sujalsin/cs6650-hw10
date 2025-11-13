@@ -1,0 +1,71 @@
+version: "3.9"
+
+services:
+  leader:
+    build: .
+    image: leader-follower:latest
+    container_name: leader
+    command:
+      - "--role"
+      - "leader"
+      - "--listen"
+      - ":8080"
+      - "--strategy"
+      - "${STRATEGY:-strong}"
+      - "--peers"
+      - "http://follower1:8080,http://follower2:8080,http://follower3:8080,http://follower4:8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      - follower1
+      - follower2
+      - follower3
+      - follower4
+  follower1:
+    image: leader-follower:latest
+    container_name: follower1
+    command:
+      - "--role"
+      - "follower"
+      - "--listen"
+      - ":8080"
+      - "--id"
+      - "follower1"
+    ports:
+      - "8081:8080"
+  follower2:
+    image: leader-follower:latest
+    container_name: follower2
+    command:
+      - "--role"
+      - "follower"
+      - "--listen"
+      - ":8080"
+      - "--id"
+      - "follower2"
+    ports:
+      - "8082:8080"
+  follower3:
+    image: leader-follower:latest
+    container_name: follower3
+    command:
+      - "--role"
+      - "follower"
+      - "--listen"
+      - ":8080"
+      - "--id"
+      - "follower3"
+    ports:
+      - "8083:8080"
+  follower4:
+    image: leader-follower:latest
+    container_name: follower4
+    command:
+      - "--role"
+      - "follower"
+      - "--listen"
+      - ":8080"
+      - "--id"
+      - "follower4"
+    ports:
+      - "8084:8080"
